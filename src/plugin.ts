@@ -13,7 +13,6 @@ import {
 import {
   DEFAULT_HTTP_TIMEOUT_MS,
   DEFAULT_MAX_BODY_BYTES,
-  deadlineSignal,
   fetchJson,
   parseAllowedBaseUrls,
   parseJsonSafely,
@@ -39,14 +38,20 @@ const MAX_ISSUES_LIMIT = 100;
 const MAX_EVENTS_LIMIT = 100;
 const SENTRY_ALLOWED_BASE_URLS_ENV = "SENTRY_ALLOWED_BASE_URLS";
 const SENTRY_REQUEST_TIMEOUT_MS = DEFAULT_HTTP_TIMEOUT_MS;
+const PAGINATION_TIMEOUT_MS = 120_000;
 const DEFAULT_GET_MAX_RETRIES = 4;
 const SENTRY_BASE_BACKOFF_MS = 250;
 const SENTRY_MAX_BACKOFF_MS = 30_000;
 const MAX_PAGINATION_PAGES = 100;
 const MAX_ERROR_DETAIL_CHARS = 300;
+const ORG_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const ISSUE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const ISO_TIME_PART_PATTERN = /[T ]\d{2}:\d{2}/i;
+const ISO_TIMEZONE_SUFFIX_PATTERN = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+const LINK_PLACEHOLDER_ORIGIN = "https://placeholder.invalid";
 const LINK_RESULTS_PATTERN = /results="([^"]+)"/i;
 const LINK_CURSOR_PATTERN = /cursor="([^"]+)"/i;
-const LINK_URL_PATTERN = /<([^>]+)>/;
+const LINK_SEGMENT_PATTERN = /^<([^>]+)>(.*)$/;
 const LINK_NEXT_PATTERN = /rel="next"/i;
 
 type SentryRequestOptions = {
@@ -87,6 +92,28 @@ function readIdString(value: unknown, fallback = ""): string {
   }
 
   return fallback;
+}
+
+function requireOrgSlug(value: unknown): string {
+  const orgSlug = requireString(value, "orgSlug");
+  if (!ORG_SLUG_PATTERN.test(orgSlug)) {
+    throw new Error("orgSlug must be a valid Sentry organization slug.");
+  }
+
+  return orgSlug;
+}
+
+function requireIssueId(value: unknown): string {
+  const issueId = readIdString(value);
+  if (issueId.length === 0) {
+    throw new Error("issueId is required.");
+  }
+
+  if (!ISSUE_ID_PATTERN.test(issueId)) {
+    throw new Error("issueId must be a valid Sentry issue ID.");
+  }
+
+  return issueId;
 }
 
 function readSentryAllowedBaseUrlsEnv(): string {
@@ -149,11 +176,26 @@ function readSentryOrigin(auth: Record<string, unknown>): string {
     return SENTRY_DEFAULT_ORIGIN;
   }
 
-  const parsed = validateBaseUrl(configured, {
-    allowedOrigins: readAllowedSentryOrigins(),
-    allowHttp: false,
-    preservePath: true,
-  });
+  let parsed: URL;
+  try {
+    parsed = validateBaseUrl(configured, {
+      allowedOrigins: readAllowedSentryOrigins(),
+      allowHttp: false,
+      preservePath: true,
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message.includes("not in the allowed origins list")
+    ) {
+      throw new Error(
+        `${error.message} Set ${SENTRY_ALLOWED_BASE_URLS_ENV} to allow this Sentry host.`,
+        { cause: error },
+      );
+    }
+
+    throw error;
+  }
 
   if (parsed.pathname !== "/" && parsed.pathname !== SENTRY_API_PATH) {
     throw new Error(
@@ -276,14 +318,22 @@ function extractSentryErrorDetail(
     return undefined;
   }
 
-  const detail =
-    readOptionalString(parsed.value.detail) ??
-    readOptionalString(parsed.value.error);
-  if (detail === undefined) {
+  const detail = readOptionalString(parsed.value.detail);
+  const errorCode = readOptionalString(parsed.value.error);
+  const errorDescription = readOptionalString(parsed.value.error_description);
+  let rawDetail = detail;
+  if (rawDetail === undefined) {
+    if (errorCode !== undefined && errorDescription !== undefined) {
+      rawDetail = `${errorCode}: ${errorDescription}`;
+    } else {
+      rawDetail = errorDescription ?? errorCode;
+    }
+  }
+  if (rawDetail === undefined) {
     return undefined;
   }
 
-  const collapsed = detail.replace(/\s+/g, " ").trim();
+  const collapsed = rawDetail.replace(/\s+/g, " ").trim();
   if (collapsed.length <= MAX_ERROR_DETAIL_CHARS) {
     return collapsed;
   }
@@ -303,7 +353,8 @@ function formatSentryFailure(
     return `Sentry API ${String(result.status)}: ${detail}`;
   }
 
-  return `Sentry API ${result.error}`;
+  const normalizedError = result.error.replace(/^HTTP\s+/i, "");
+  return `Sentry API ${normalizedError}`;
 }
 
 function getLinkMatchValue(
@@ -330,18 +381,30 @@ function withOptionalNextCursor(
   return { hasMore };
 }
 
-function parseCursorFromLinkUrl(
+function splitLinkSegment(
   segment: string,
-  hasMore: boolean,
-): SentryPageCursor {
-  const url = getLinkMatchValue(segment, LINK_URL_PATTERN);
-  if (url === undefined) {
-    return { hasMore };
+): { targetUrl: string; params: string } | undefined {
+  const match = LINK_SEGMENT_PATTERN.exec(segment);
+  const targetUrl = match?.[1];
+  const params = match?.[2];
+  if (
+    typeof targetUrl !== "string" ||
+    targetUrl.length === 0 ||
+    typeof params !== "string"
+  ) {
+    return undefined;
   }
 
+  return { targetUrl, params };
+}
+
+function parseCursorFromLinkUrl(
+  targetUrl: string,
+  hasMore: boolean,
+): SentryPageCursor {
   try {
     return withOptionalNextCursor(
-      new URL(url).searchParams.get("cursor"),
+      new URL(targetUrl, LINK_PLACEHOLDER_ORIGIN).searchParams.get("cursor"),
       hasMore,
     );
   } catch {
@@ -349,15 +412,18 @@ function parseCursorFromLinkUrl(
   }
 }
 
-function parseCursorFromLinkSegment(segment: string): SentryPageCursor {
+function parseCursorFromLinkSegment(
+  targetUrl: string,
+  params: string,
+): SentryPageCursor {
   const hasMore =
-    getLinkMatchValue(segment, LINK_RESULTS_PATTERN)?.toLowerCase() === "true";
-  const cursor = getLinkMatchValue(segment, LINK_CURSOR_PATTERN);
+    getLinkMatchValue(params, LINK_RESULTS_PATTERN)?.toLowerCase() === "true";
+  const cursor = getLinkMatchValue(params, LINK_CURSOR_PATTERN);
   if (cursor !== undefined) {
     return { nextCursor: cursor, hasMore };
   }
 
-  return parseCursorFromLinkUrl(segment, hasMore);
+  return parseCursorFromLinkUrl(targetUrl, hasMore);
 }
 
 function parseNextCursor(linkHeader: string | null): SentryPageCursor {
@@ -367,8 +433,9 @@ function parseNextCursor(linkHeader: string | null): SentryPageCursor {
 
   const segments = linkHeader.split(/,(?=\s*<)/).map((part) => part.trim());
   for (const segment of segments) {
-    if (LINK_NEXT_PATTERN.test(segment)) {
-      return parseCursorFromLinkSegment(segment);
+    const parsed = splitLinkSegment(segment);
+    if (parsed !== undefined && LINK_NEXT_PATTERN.test(parsed.params)) {
+      return parseCursorFromLinkSegment(parsed.targetUrl, parsed.params);
     }
   }
 
@@ -390,6 +457,18 @@ function parseOptionalIsoDate(
   const parsed = parseIsoDate(value);
   if (parsed === undefined) {
     throw new Error(`${fieldName} must be a valid ISO-8601 date or timestamp.`);
+  }
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (
+      ISO_TIME_PART_PATTERN.test(trimmed) &&
+      !ISO_TIMEZONE_SUFFIX_PATTERN.test(trimmed)
+    ) {
+      throw new Error(
+        `${fieldName} must include a timezone offset (for example 2026-01-10T08:00:00Z).`,
+      );
+    }
   }
 
   return parsed;
@@ -463,24 +542,30 @@ function buildIssuesUrl(params: {
   return url;
 }
 
+function isTimeoutErrorLike(reason: unknown): boolean {
+  return (
+    (reason instanceof DOMException || reason instanceof Error) &&
+    reason.name === "TimeoutError"
+  );
+}
+
 function assertWithinDeadline(
   operation: DesktopPluginOperationContext | undefined,
 ): void {
-  const { signal, cleanup } = deadlineSignal(
-    operation,
-    SENTRY_REQUEST_TIMEOUT_MS,
-  );
-  try {
-    if (signal.aborted) {
-      const reason: unknown = signal.reason;
-      if (reason instanceof Error) {
-        throw reason;
-      }
-
-      throw new Error("HTTP request was cancelled.");
+  if (operation?.signal?.aborted === true) {
+    if (isTimeoutErrorLike(operation.signal.reason)) {
+      throw new Error("Operation deadline exceeded.");
     }
-  } finally {
-    cleanup();
+
+    throw new Error("HTTP request was cancelled.");
+  }
+
+  if (
+    operation?.deadlineAt !== undefined &&
+    Number.isFinite(operation.deadlineAt) &&
+    operation.deadlineAt <= Date.now()
+  ) {
+    throw new Error("Operation deadline exceeded.");
   }
 }
 
@@ -496,13 +581,15 @@ function createPaginationOperation(
 
   return {
     ...operation,
-    deadlineAt: Date.now() + SENTRY_REQUEST_TIMEOUT_MS,
+    deadlineAt: Date.now() + PAGINATION_TIMEOUT_MS,
   };
 }
 
 async function requestSentryJson(
   options: SentryRequestOptions,
 ): Promise<SentryJsonResponse> {
+  assertWithinDeadline(options.operation);
+
   const method = options.method ?? "GET";
   const maxRetries =
     method === "GET" ? (options.maxRetries ?? DEFAULT_GET_MAX_RETRIES) : 0;
@@ -764,7 +851,7 @@ async function listProjects(
 ): Promise<DesktopPluginCodeActionHandlerResult> {
   const { auth, input, operation } = context;
   const accessToken = requireString(auth.accessToken, "accessToken");
-  const orgSlug = requireString(input.orgSlug, "orgSlug");
+  const orgSlug = requireOrgSlug(input.orgSlug);
   const apiBase = readApiBase(auth);
   const records = await fetchPaginatedSentryRecords({
     baseUrl: new URL(
@@ -827,7 +914,7 @@ async function fetchIssues(params: {
 }): Promise<DesktopPluginCodeActionHandlerResult> {
   const { auth, input, operation } = params;
   const accessToken = requireString(auth.accessToken, "accessToken");
-  const orgSlug = requireString(input.orgSlug, "orgSlug");
+  const orgSlug = requireOrgSlug(input.orgSlug);
   const apiBase = readApiBase(auth);
   const limit = boundedInteger(
     input.limit,
@@ -865,8 +952,8 @@ async function listIssueEvents(
 ): Promise<DesktopPluginCodeActionHandlerResult> {
   const { auth, input, operation } = context;
   const accessToken = requireString(auth.accessToken, "accessToken");
-  const orgSlug = requireString(input.orgSlug, "orgSlug");
-  const issueId = requireString(input.issueId, "issueId");
+  const orgSlug = requireOrgSlug(input.orgSlug);
+  const issueId = requireIssueId(input.issueId);
   const apiBase = readApiBase(auth);
   const limit = boundedInteger(
     input.limit,
@@ -1041,6 +1128,7 @@ const plugin: DesktopCodePlugin = {
           label: "Code",
           type: "string",
           required: true,
+          secret: true,
         },
         {
           key: "redirectUri",
