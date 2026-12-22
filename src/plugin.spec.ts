@@ -1011,11 +1011,13 @@ describe("Sentry plugin package", () => {
 
     vi.stubGlobal(
       "fetch",
-      createStubFetch([createTextResponse("Bad Gateway", 400)]),
+      createStubFetch([
+        createTextResponse("Bad request: GET /organizations/ echoed", 400),
+      ]),
     );
     await expect(
       action("list_organizations").execute(sentryContext("list_organizations")),
-    ).rejects.toThrow("Sentry API 400: Bad Gateway");
+    ).rejects.toThrow(/^Sentry API 400: Unknown Sentry API error$/);
 
     vi.stubGlobal(
       "fetch",
@@ -1028,6 +1030,32 @@ describe("Sentry plugin package", () => {
     await expect(
       action("list_organizations").execute(sentryContext("list_organizations")),
     ).rejects.toThrow("Response body exceeded maximum allowed size");
+  });
+
+  it("never shows an access token that has a line break in it", async () => {
+    await expect(
+      action("list_organizations").execute(
+        sentryContext("list_organizations", {
+          auth: { accessToken: "wrapped-key\n998877" },
+        }),
+      ),
+    ).rejects.toThrow(/^(?!.*998877).*\[REDACTED\]/s);
+  });
+
+  it("names the code when Sentry refuses with an object", async () => {
+    vi.stubEnv("SENTRY_ALLOWED_BASE_URLS", "sentry.example.com");
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createJsonResponse(
+          { detail: { code: "sso-required", message: "Must login via SSO" } },
+          403,
+        ),
+      ]),
+    );
+    await expect(
+      action("list_organizations").execute(sentryContext("list_organizations")),
+    ).rejects.toThrow("Sentry API 403: sso-required");
   });
 
   it("honors Retry-After HTTP-dates and stops after exhausting GET retries on persistent 5xx", async () => {
