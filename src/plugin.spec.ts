@@ -1015,7 +1015,7 @@ describe("Sentry plugin package", () => {
     );
     await expect(
       action("list_organizations").execute(sentryContext("list_organizations")),
-    ).rejects.toThrow("Sentry API 400: Bad Gateway");
+    ).rejects.toThrow(/^(?!.*Bad Gateway)Sentry API 400/);
 
     vi.stubGlobal(
       "fetch",
@@ -1028,6 +1028,16 @@ describe("Sentry plugin package", () => {
     await expect(
       action("list_organizations").execute(sentryContext("list_organizations")),
     ).rejects.toThrow("Response body exceeded maximum allowed size");
+  });
+
+  it("never shows an access token that has a line break in it", async () => {
+    await expect(
+      action("list_organizations").execute(
+        sentryContext("list_organizations", {
+          auth: { accessToken: "wrapped-key\n998877" },
+        }),
+      ),
+    ).rejects.toThrow(/^(?!.*998877).*\[REDACTED\]/s);
   });
 
   it("honors Retry-After HTTP-dates and stops after exhausting GET retries on persistent 5xx", async () => {

@@ -11,6 +11,7 @@ import {
   extractJsonErrorField,
   fetchJson,
   parseLinkHeader,
+  redactText,
   resolveAllowedBaseUrl,
   type FetchJsonResult,
 } from "@bitsentry/plugin-sdk/http";
@@ -88,16 +89,17 @@ function formatSentryFailure(
   secrets: readonly string[],
 ): string {
   if (result.status === 0 || (result.status >= 200 && result.status < 300)) {
-    return result.error;
+    return redactText(result.error, { secrets });
   }
-  const detail = extractJsonErrorField(result.bodyText, {
-    combineOAuthError: true,
-    secrets,
-  });
-  if (detail !== undefined) {
-    return `Sentry API ${String(result.status)}: ${detail}`;
-  }
-  return `Sentry API ${result.error.replace(/^HTTP\s+/i, "")}`;
+  const detail =
+    extractJsonErrorField(result.bodyText, {
+      combineOAuthError: true,
+      secrets,
+    }) ??
+    /"detail"\s*:\s*\{\s*"code"\s*:\s*"([a-z-]{1,60})"/.exec(
+      result.bodyText ?? "",
+    )?.[1];
+  return `Sentry API ${String(result.status)}: ${detail ?? "Unknown Sentry API error"}`;
 }
 
 function parseNextCursor(linkHeader: string | null): {
